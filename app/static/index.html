@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Enterprise KB Agent · 企业业务逻辑智能问答</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">KB</div>
+        <div>
+          <div class="brand-title">Enterprise KB Agent</div>
+          <div class="brand-sub">企业业务逻辑智能体 MVP</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-btn active" data-tab="qa">智能问答</button>
+        <button class="nav-btn" data-tab="docs">知识库管理</button>
+        <button class="nav-btn" data-tab="glossary">业务术语表</button>
+        <button class="nav-btn" data-tab="ops">知识盲区与反馈</button>
+      </nav>
+
+      <div class="status-card" id="statusCard">
+        <div class="status-title">系统运行状态</div>
+        <div class="status-row"><span>对话模型</span><span id="statLlm" class="pill">-</span></div>
+        <div class="status-row"><span>向量检索</span><span id="statEmb" class="pill">-</span></div>
+        <div class="status-row"><span>生效文档</span><strong id="statDocs">0</strong></div>
+        <div class="status-row"><span>业务术语</span><strong id="statTerms">0</strong></div>
+        <div class="status-row"><span>知识盲区</span><strong id="statGaps">0</strong></div>
+        <button class="btn-secondary full-width" id="seedDemoBtn" title="导入内置 3 份示例企业文档和术语表">
+          一键导入示例数据
+        </button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- TAB 1: Q&A -->
+      <section class="panel active" id="tab-qa">
+        <header class="panel-header">
+          <div>
+            <h1>企业业务逻辑问答</h1>
+            <p class="muted">基于权限隔离（ACL 前置过滤）+ 混合检索 + 术语扩展 + 强制原文引用溯源</p>
+          </div>
+          <div class="filters">
+            <label class="inline-field">
+              <span>当前角色 (ACL)</span>
+              <select id="qaRole">
+                <option value="all">普通员工 (all)</option>
+                <option value="finance">财务 (finance)</option>
+                <option value="admin">管理员 (admin)</option>
+              </select>
+            </label>
+            <label class="inline-field">
+              <span>业务域</span>
+              <select id="qaDomain">
+                <option value="">全部业务域</option>
+              </select>
+            </label>
+            <label class="checkbox-field">
+              <input type="checkbox" id="qaIncludeDeprecated" />
+              <span>包含废弃文档</span>
+            </label>
+          </div>
+        </header>
+
+        <div class="quick-prompts">
+          <span class="muted">快速试问：</span>
+          <button class="chip" data-q="大B客户申请退款有什么特殊流程和时效？">大B客户退款流程</button>
+          <button class="chip" data-q="退款返回 ERR_4012 是什么意思？该怎么处理？">ERR_4012 怎么处理</button>
+          <button class="chip" data-q="T+1清分在什么时间执行？有哪些订单会被拦截？">T+1清分规则(仅财务可见)</button>
+          <button class="chip" data-q="出差住宿报销标准是多少？发票最晚多久提交？">出差报销标准</button>
+        </div>
+
+        <div class="qa-feed" id="qaFeed">
+          <div class="empty-state" id="qaEmpty">
+            <h3>开始提问公司业务逻辑</h3>
+            <p>如果刚启动系统，可先点击左侧「一键导入示例数据」，或前往「知识库管理」上传本地 PDF / Word / TXT 文档。</p>
+            <p class="muted">提示：切换右上角「当前角色」为 <code>普通员工</code> vs <code>财务</code> 再问 T+1 清分，即可直观验证文档级 ACL 权限隔离效果。</p>
+          </div>
+        </div>
+
+        <form class="ask-bar" id="askForm">
+          <textarea id="questionInput" rows="2" placeholder="输入你想了解的业务逻辑、流程规则、错误码或术语口径…（Enter 发送，Shift+Enter 换行）" required></textarea>
+          <button type="submit" class="btn-primary" id="askBtn">发送提问</button>
+        </form>
+      </section>
+
+      <!-- TAB 2: Documents -->
+      <section class="panel" id="tab-docs">
+        <header class="panel-header">
+          <div>
+            <h1>知识库文档管理</h1>
+            <p class="muted">支持本地 PDF、Word (.docx)、TXT、Markdown；自动解析表格、父子分块与内容去重</p>
+          </div>
+        </header>
+
+        <form class="card form-grid" id="uploadForm">
+          <div class="field span-2">
+            <label>选择本地文档 (.pdf / .docx / .txt / .md)</label>
+            <input type="file" id="docFile" accept=".pdf,.docx,.txt,.md" required />
+          </div>
+          <div class="field">
+            <label>业务域</label>
+            <input type="text" id="docDomain" value="通用" placeholder="例如：订单与售后、财务结算" required />
+          </div>
+          <div class="field">
+            <label>版本号</label>
+            <input type="text" id="docVersion" value="v1.0" placeholder="例如：v2.0" required />
+          </div>
+          <div class="field">
+            <label>文档负责人 (Owner)</label>
+            <input type="text" id="docOwner" value="未指定" placeholder="例如：张三(产品)" required />
+          </div>
+          <div class="field">
+            <label>可见角色 (逗号分隔，all 表示全员)</label>
+            <input type="text" id="docRoles" value="all" placeholder="例如：all 或 finance,admin" required />
+          </div>
+          <div class="field span-2 form-actions">
+            <button type="submit" class="btn-primary" id="uploadBtn">上传并解析入库</button>
+            <span id="uploadMsg" class="muted"></span>
+          </div>
+        </form>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>已入库文档</h3>
+            <button class="btn-secondary" id="refreshDocsBtn">刷新列表</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>文件名</th>
+                  <th>业务域</th>
+                  <th>版本</th>
+                  <th>状态</th>
+                  <th>负责人</th>
+                  <th>ACL 权限</th>
+                  <th>分块(父/子)</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="docsTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: Glossary -->
+      <section class="panel" id="tab-glossary">
+        <header class="panel-header">
+          <div>
+            <h1>企业业务术语表（Glossary）</h1>
+            <p class="muted">沉淀公司内部黑话、缩写与指标口径，问答时自动触发术语对齐与查询扩展</p>
+          </div>
+        </header>
+
+        <form class="card form-grid" id="glossaryForm">
+          <div class="field">
+            <label>标准术语</label>
+            <input type="text" id="termName" placeholder="例如：大B客户" required />
+          </div>
+          <div class="field">
+            <label>常见别名 / 缩写（逗号分隔）</label>
+            <input type="text" id="termAliases" placeholder="例如：KA客户, 企业协议户" />
+          </div>
+          <div class="field">
+            <label>所属业务域</label>
+            <input type="text" id="termDomain" value="通用" />
+          </div>
+          <div class="field">
+            <label>负责人</label>
+            <input type="text" id="termOwner" value="未指定" />
+          </div>
+          <div class="field span-2">
+            <label>标准业务定义</label>
+            <textarea id="termDefinition" rows="2" placeholder="清晰写明该术语在公司内部的准确业务含义或计算口径…" required></textarea>
+          </div>
+          <div class="field span-2 form-actions">
+            <button type="submit" class="btn-primary">保存术语</button>
+            <span id="glossaryMsg" class="muted"></span>
+          </div>
+        </form>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>已维护术语</h3>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>术语</th>
+                  <th>别名</th>
+                  <th>业务定义</th>
+                  <th>业务域</th>
+                  <th>负责人</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="glossaryTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: Knowledge Gaps & Feedback -->
+      <section class="panel" id="tab-ops">
+        <header class="panel-header">
+          <div>
+            <h1>知识盲区与运营闭环</h1>
+            <p class="muted">自动归集“未检索到答案”或“被员工点踩”的高频问题，用于提醒业务 Owner 补全文档</p>
+          </div>
+          <div class="filters">
+            <label class="checkbox-field">
+              <input type="checkbox" id="opsGapsOnly" checked />
+              <span>仅看知识盲区 / 差评</span>
+            </label>
+            <button class="btn-secondary" id="refreshOpsBtn">刷新记录</button>
+          </div>
+        </header>
+
+        <div class="card">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>提问内容</th>
+                  <th>角色 / 域</th>
+                  <th>置信度</th>
+                  <th>冲突</th>
+                  <th>反馈与备注</th>
+                </tr>
+              </thead>
+              <tbody id="opsTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
