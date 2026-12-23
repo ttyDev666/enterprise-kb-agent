@@ -128,3 +128,6 @@ class SystemStatusOut(BaseModel):
     knowledge_gap_count: int
     domains: list[str]
     roles: list[str]
+    sqlite_journal_mode: str = "wal"
+    cache_entries: int = 0
+    cache_hits: int = 0

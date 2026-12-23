@@ -40,7 +40,12 @@ def create_app(
     db = KnowledgeBaseDB(cfg.db_path)
     client = llm_client or OpenAICompatClient(cfg)
     pipeline = IngestionPipeline(cfg, db, client)
-    retriever = HybridRetriever(db, client)
+    retriever = HybridRetriever(
+        db,
+        client,
+        max_cache_entries=cfg.retrieval_cache_max_entries,
+        max_cache_chunks=cfg.retrieval_cache_max_chunks,
+    )
     agent = EnterpriseKBAgent(cfg, db, client, retriever)
 
     app = FastAPI(
@@ -61,6 +66,7 @@ def create_app(
     app.state.db = db
     app.state.llm_client = client
     app.state.pipeline = pipeline
+    app.state.retriever = retriever
     app.state.agent = agent
 
     # ------------------------------------------------------------------
@@ -73,12 +79,16 @@ def create_app(
     @app.get("/api/status", response_model=SystemStatusOut)
     def system_status() -> SystemStatusOut:
         stats = db.get_system_stats()
+        cache = retriever.cache_stats()
         return SystemStatusOut(
             llm_enabled=client.chat_available,
             llm_model=cfg.llm_model,
             llm_base_url=cfg.llm_base_url,
             embeddings_enabled=client.embeddings_available,
             embedding_model=cfg.embedding_model,
+            sqlite_journal_mode=db.get_journal_mode(),
+            cache_entries=cache["entries"],
+            cache_hits=cache["hits"],
             **stats,
         )
 

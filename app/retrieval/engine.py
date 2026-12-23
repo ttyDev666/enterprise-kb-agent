@@ -1,7 +1,9 @@
-"""Hybrid retriever with ACL pre-filtering, BM25 + Vector RRF fusion, and parent-chunk expansion."""
+"""Hybrid retriever with ACL pre-filtering, bounded LRU in-memory index cache, BM25 + Vector RRF, and parent expansion."""
 
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -19,38 +21,54 @@ class RetrievalResult:
     mode: str  # "hybrid" | "bm25_only" | "empty"
 
 
+@dataclass
+class _CachedScopeIndex:
+    candidates: list[dict[str, Any]]
+    bm25: BM25Okapi
+    vec_indices: list[int]
+    vec_matrix: Optional[np.ndarray]
+
+
 class HybridRetriever:
-    """Retrieves top-K parent chunks using ACL pre-filtering and RRF over BM25 + dense vectors."""
+    """Retrieves top-K parent chunks using ACL pre-filtering, bounded LRU index cache, and RRF over BM25 + vectors."""
 
     RRF_K = 60
     MIN_VECTOR_SIMILARITY = 0.28
 
-    def __init__(self, db: KnowledgeBaseDB, llm_client: OpenAICompatClient):
+    def __init__(
+        self,
+        db: KnowledgeBaseDB,
+        llm_client: OpenAICompatClient,
+        *,
+        max_cache_entries: int = 16,
+        max_cache_chunks: int = 50000,
+    ):
         self.db = db
         self.llm_client = llm_client
+        self.max_cache_entries = max(0, max_cache_entries)
+        self.max_cache_chunks = max(0, max_cache_chunks)
 
-    def search(
-        self,
-        *,
-        queries: list[str],
-        user_role: str = "all",
-        domain: Optional[str] = None,
-        include_deprecated: bool = False,
-        top_k: int = 5,
-    ) -> RetrievalResult:
-        # Step 1: Hard ACL + status + domain pre-filtering BEFORE scoring
-        candidates = self.db.fetch_authorized_child_chunks(
-            user_role=user_role,
-            domain=domain,
-            include_deprecated=include_deprecated,
-        )
-        if not candidates:
-            return RetrievalResult(parent_chunks=[], mode="empty")
+        self._cache_lock = threading.Lock()
+        self._cache_version = -1
+        self._scope_cache: OrderedDict[tuple[str, Optional[str], bool], _CachedScopeIndex] = OrderedDict()
+        self._cache_hits = 0
+        self._cache_misses = 0
 
+    def cache_stats(self) -> dict[str, int]:
+        with self._cache_lock:
+            return {
+                "entries": len(self._scope_cache),
+                "max_entries": self.max_cache_entries,
+                "hits": self._cache_hits,
+                "misses": self._cache_misses,
+                "version": self._cache_version,
+            }
+
+    @staticmethod
+    def _build_scope_index(candidates: list[dict[str, Any]]) -> _CachedScopeIndex:
         corpus_tokens = [c["tokens"] or ["__empty__"] for c in candidates]
         bm25 = BM25Okapi(corpus_tokens)
 
-        # Prepare vector matrix for candidates that have embeddings
         vec_indices: list[int] = []
         vec_rows: list[np.ndarray] = []
         for idx, c in enumerate(candidates):
@@ -61,14 +79,90 @@ class HybridRetriever:
                     vec_indices.append(idx)
                     vec_rows.append(emb / norm)
 
-        use_vectors = bool(vec_rows and self.llm_client.embeddings_available)
+        vec_matrix = np.vstack(vec_rows) if vec_rows else None
+        return _CachedScopeIndex(
+            candidates=candidates,
+            bm25=bm25,
+            vec_indices=vec_indices,
+            vec_matrix=vec_matrix,
+        )
+
+    def _get_or_build_scope_index(
+        self,
+        *,
+        user_role: str,
+        domain: Optional[str],
+        include_deprecated: bool,
+    ) -> Optional[_CachedScopeIndex]:
+        scope_key = ((user_role or "all").strip().lower(), domain or None, bool(include_deprecated))
+        current_version = self.db.index_version
+
+        if self.max_cache_entries > 0:
+            with self._cache_lock:
+                if self._cache_version != current_version:
+                    self._scope_cache.clear()
+                    self._cache_version = current_version
+                elif scope_key in self._scope_cache:
+                    self._scope_cache.move_to_end(scope_key)
+                    self._cache_hits += 1
+                    return self._scope_cache[scope_key]
+                self._cache_misses += 1
+
+        # Hard ACL + status + domain pre-filtering BEFORE scoring
+        candidates = self.db.fetch_authorized_child_chunks(
+            user_role=user_role,
+            domain=domain,
+            include_deprecated=include_deprecated,
+        )
+        if not candidates:
+            return None
+
+        scope_index = self._build_scope_index(candidates)
+
+        # Store in bounded LRU cache (skip oversized snapshots to keep RAM strictly capped)
+        if self.max_cache_entries > 0 and len(candidates) <= self.max_cache_chunks:
+            with self._cache_lock:
+                if self.db.index_version == current_version:
+                    if self._cache_version != current_version:
+                        self._scope_cache.clear()
+                        self._cache_version = current_version
+                    self._scope_cache[scope_key] = scope_index
+                    self._scope_cache.move_to_end(scope_key)
+                    while len(self._scope_cache) > self.max_cache_entries:
+                        self._scope_cache.popitem(last=False)
+
+        return scope_index
+
+    def search(
+        self,
+        *,
+        queries: list[str],
+        user_role: str = "all",
+        domain: Optional[str] = None,
+        include_deprecated: bool = False,
+        top_k: int = 5,
+    ) -> RetrievalResult:
+        # Step 1: Fetch ACL-filtered scope index (served from bounded LRU memory cache on hits)
+        scope_index = self._get_or_build_scope_index(
+            user_role=user_role,
+            domain=domain,
+            include_deprecated=include_deprecated,
+        )
+        if scope_index is None:
+            return RetrievalResult(parent_chunks=[], mode="empty")
+
+        candidates = scope_index.candidates
+        bm25 = scope_index.bm25
+        vec_indices = scope_index.vec_indices
+        vec_matrix = scope_index.vec_matrix
+
+        use_vectors = bool(vec_matrix is not None and self.llm_client.embeddings_available)
         query_vectors: Optional[list[list[float]]] = None
         if use_vectors:
             query_vectors = self.llm_client.embed_texts(queries)
             if not query_vectors or len(query_vectors) != len(queries):
                 use_vectors = False
 
-        vec_matrix = np.vstack(vec_rows) if use_vectors else None
         mode = "hybrid" if use_vectors else "bm25_only"
 
         # Aggregate RRF scores per child chunk across all rewritten queries

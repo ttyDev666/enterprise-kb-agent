@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -41,18 +42,31 @@ def role_has_access(user_role: str, allowed_roles: list[str]) -> bool:
 
 
 class KnowledgeBaseDB:
-    """Thread-safe SQLite store supporting ACL-filtered retrieval and governance metadata."""
+    """Thread-safe SQLite store (WAL mode) supporting ACL-filtered retrieval and governance metadata."""
 
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._version_lock = threading.Lock()
+        self._index_version = 0
         self._init_schema()
+
+    @property
+    def index_version(self) -> int:
+        with self._version_lock:
+            return self._index_version
+
+    def _bump_index_version(self) -> None:
+        with self._version_lock:
+            self._index_version += 1
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
         try:
             yield conn
             conn.commit()
@@ -64,6 +78,8 @@ class KnowledgeBaseDB:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            # Enable WAL mode for concurrent reads/writes and lower SSD write amplification
+            conn.execute("PRAGMA journal_mode = WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS documents (
@@ -228,7 +244,9 @@ class KnowledgeBaseDB:
                 )
 
             row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
-            return self._row_to_doc(conn, row)
+            doc = self._row_to_doc(conn, row)
+        self._bump_index_version()
+        return doc
 
     def _row_to_doc(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         doc_id = row["id"]
@@ -314,7 +332,9 @@ class KnowledgeBaseDB:
             if cur.rowcount == 0:
                 return None
             row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
-            return self._row_to_doc(conn, row)
+            doc = self._row_to_doc(conn, row)
+        self._bump_index_version()
+        return doc
 
     def delete_document(self, doc_id: str) -> Optional[str]:
         with self._connect() as conn:
@@ -325,7 +345,13 @@ class KnowledgeBaseDB:
                 return None
             stored_path = row["stored_path"]
             conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
-            return stored_path
+        self._bump_index_version()
+        return stored_path
+
+    def get_journal_mode(self) -> str:
+        with self._connect() as conn:
+            row = conn.execute("PRAGMA journal_mode;").fetchone()
+            return str(row[0]).lower() if row else "unknown"
 
     def fetch_authorized_child_chunks(
         self,

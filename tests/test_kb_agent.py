@@ -269,3 +269,53 @@ def test_bm25_fallback_and_no_api_key_extractive_mode(tmp_path: Path) -> None:
     assert body["confidence"] == "medium"
     assert len(body["citations"]) >= 1
     assert "LLM_API_KEY" in body["answer"]
+
+
+def test_sqlite_wal_mode_and_bounded_retrieval_cache(tmp_path: Path) -> None:
+    """Verify SQLite WAL mode is enabled and retrieval cache hits, invalidates, and enforces LRU bounds."""
+    settings = Settings(
+        data_dir=str(tmp_path / "data"),
+        llm_api_key="",
+        retrieval_cache_max_entries=2,
+    )
+    app = create_app(settings=settings)
+    client = TestClient(app)
+
+    # 1. Verify SQLite WAL mode is active
+    status = client.get("/api/status").json()
+    assert status["sqlite_journal_mode"] == "wal"
+
+    client.post("/api/demo/seed")
+    retriever = app.state.retriever
+
+    # 2. Repeated query in same scope -> 1st miss, 2nd served purely from memory cache
+    client.post("/api/ask", json={"question": "大B客户退款流程是什么？", "user_role": "all"})
+    stats_after_1 = retriever.cache_stats()
+    assert stats_after_1["misses"] == 1
+    assert stats_after_1["hits"] == 0
+    assert stats_after_1["entries"] == 1
+
+    client.post("/api/ask", json={"question": "ERR_4012 怎么处理？", "user_role": "all"})
+    stats_after_2 = retriever.cache_stats()
+    assert stats_after_2["misses"] == 1
+    assert stats_after_2["hits"] == 1
+
+    # 3. Query 2 more distinct scopes -> LRU cap strictly holds at max_entries=2
+    client.post("/api/ask", json={"question": "T+1清分时间？", "user_role": "finance"})
+    client.post("/api/ask", json={"question": "报销标准？", "user_role": "admin"})
+    stats_bounded = retriever.cache_stats()
+    assert stats_bounded["entries"] == 2
+
+    # 4. Mutating a document bumps DB index_version and auto-invalidates stale cache
+    docs = client.get("/api/documents").json()
+    target_doc = docs[0]
+    prev_version = app.state.db.index_version
+    client.patch(f"/api/documents/{target_doc['id']}", json={"version": "v2.1"})
+    assert app.state.db.index_version == prev_version + 1
+
+    misses_before = retriever.cache_stats()["misses"]
+    client.post("/api/ask", json={"question": "大B客户退款流程是什么？", "user_role": "all"})
+    stats_after_mut = retriever.cache_stats()
+    assert stats_after_mut["misses"] == misses_before + 1
+    assert stats_after_mut["entries"] == 1
+

@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     top_k_parents: int = 5
     enable_query_rewrite: bool = True
     min_relevance_score: float = 0.008
+    retrieval_cache_max_entries: int = 16
+    retrieval_cache_max_chunks: int = 50000
 
     @property
     def data_path(self) -> Path:

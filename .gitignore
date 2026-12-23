@@ -13,6 +13,8 @@ env/
 .env
 data/
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
 
